@@ -1,0 +1,15 @@
+.venv/
+.env
+*.pt
+*.engine
+*.onnx
+node_modules/
+dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.log
+*.mp4
+*.avi
+*.mov
+*.mkv
