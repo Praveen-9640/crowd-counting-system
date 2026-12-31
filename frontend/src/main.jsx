@@ -407,25 +407,25 @@ function App() {
 
       ws.onopen = async () => {
         if (!live()) return;
-        if (!camera && useOverlay && video.current) {
-          try {
-            await video.current.play();
-          } catch {
-            // Autoplay fallback
-          }
-        }
         if (useOverlay) {
           show("overlay");
           startPlaybackLoop();
         }
-        sendNext();
+        if (!camera && useOverlay && video.current) {
+          // Request frame 0 first; start native playback once model is ready
+          s.time = performance.now();
+          s.awaitingFirstFrame = true;
+          ws.send(JSON.stringify({ t: 0 }));
+        } else {
+          sendNext();
+        }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (live())
           fail(
             Error(
-              "Stream closed unexpectedly. Backend may be waking from sleep, out of memory, or unreachable.",
+              `Stream closed unexpectedly (code ${ev?.code || 1006}). Backend may be waking from sleep, out of memory, or unreachable.`,
             ),
           );
       };
@@ -437,7 +437,18 @@ function App() {
             const data = JSON.parse(e.data);
             if (data.error) return fail(Error(data.error));
             if (data.done) return finish(s, "Finished");
+            if (data.status === "loading_model") return;
             setUploadState((prev) => (prev ? null : prev));
+            if (s.awaitingFirstFrame) {
+              s.awaitingFirstFrame = false;
+              if (!camera && useOverlay && video.current) {
+                try {
+                  await video.current.play();
+                } catch {
+                  // Autoplay fallback
+                }
+              }
+            }
 
             if (useOverlay) {
               const now = performance.now();

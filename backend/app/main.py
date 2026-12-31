@@ -16,6 +16,7 @@ import psutil
 from fastapi import FastAPI, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool as run
+from starlette.websockets import WebSocketState
 
 from .pipeline import Analytics, Detector, Settings, gpu
 
@@ -308,6 +309,7 @@ async def stream(ws: WebSocket, mode: str, key: str):
     cap = None
     end = "stopped"
     recv_task = None
+    disconnected = False
     try:
         video_fps = 30.0
         if s.path:
@@ -315,7 +317,21 @@ async def stream(ws: WebSocket, mode: str, key: str):
             fps_val = cap.get(cv2.CAP_PROP_FPS)
             if fps_val and fps_val > 0:
                 video_fps = fps_val
-        model = await run(Detector, s.config)
+        # Keep WebSocket alive with periodic status pings while model downloads/loads
+        init_task = asyncio.create_task(run(Detector, s.config))
+        while not init_task.done():
+            done_set, _ = await asyncio.wait({init_task}, timeout=10.0)
+            if init_task in done_set:
+                break
+            if s.stop or ws.client_state != WebSocketState.CONNECTED:
+                disconnected = ws.client_state != WebSocketState.CONNECTED
+                return
+            try:
+                await ws.send_json(dict(status="loading_model"))
+            except Exception:
+                disconnected = True
+                return
+        model = await init_task
         if s.stop:
             return
 
@@ -376,6 +392,7 @@ async def stream(ws: WebSocket, mode: str, key: str):
                 msg = await asyncio.wait_for(ws.receive(), 45)
                 s.last_seen = time.monotonic()
                 if msg.get("type") == "websocket.disconnect":
+                    disconnected = True
                     raise WebSocketDisconnect()
                 if s.stop:
                     break
@@ -398,21 +415,24 @@ async def stream(ws: WebSocket, mode: str, key: str):
                 await ws.send_json(data)
                 if jpeg is not None:
                     await ws.send_bytes(jpeg)
-    except (WebSocketDisconnect, TimeoutError):
+    except WebSocketDisconnect:
+        disconnected = True
+    except TimeoutError:
         pass
     except Exception as exc:
         end = "error"
         log.exception("Processing failed")
-        try:
-            await ws.send_json(
-                dict(
-                    error=str(exc)
-                    if isinstance(exc, ValueError)
-                    else "Processing failed. Check server log and model download."
+        if not disconnected and ws.client_state == WebSocketState.CONNECTED:
+            try:
+                await ws.send_json(
+                    dict(
+                        error=str(exc)
+                        if isinstance(exc, ValueError)
+                        else "Processing failed. Check server log and model download."
+                    )
                 )
-            )
-        except Exception:
-            pass
+            except Exception:
+                disconnected = True
     finally:
         if recv_task is not None:
             recv_task.cancel()
@@ -423,7 +443,8 @@ async def stream(ws: WebSocket, mode: str, key: str):
         s.stamp = time.monotonic()
         s.clean()
         s.done_event.set()
-        try:
-            await ws.close()
-        except RuntimeError:
-            pass
+        if not disconnected and ws.client_state == WebSocketState.CONNECTED:
+            try:
+                await ws.close()
+            except Exception:
+                pass

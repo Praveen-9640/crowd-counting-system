@@ -392,3 +392,50 @@ def test_session_lifecycle_and_recovery(client, monkeypatch):
     with client.websocket_connect(f"/ws/webcam/{k_fail}", headers=origin) as ws:
         assert "error" in ws.receive_json()
     assert main.get(k_fail).state == "error"
+
+
+def test_disconnect_during_init_and_inference(client, monkeypatch, tmp_path):
+    import time as _t
+
+    class SlowInitDetector:
+        def __init__(self, c):
+            _t.sleep(0.15)
+
+        def process(self, img, c, s, render=True, skipped=0):
+            _t.sleep(0.1)
+            row = s.update([(1, 0.5, 0.2)], c)
+            row.update(s.measure(5, 10, skipped=skipped))
+            s.history.append(row)
+            return None, row
+
+    monkeypatch.setattr(main, "Detector", SlowInitDetector)
+
+    # 1. Client disconnects during model initialization
+    k1 = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k1}?overlay=1", headers=origin):
+        pass
+    assert main.get(k1).state == "stopped"
+
+    # 2. Client disconnects during inference; next session is not blocked
+    path = tmp_path / "clip.avi"
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (64, 64))
+    out.write(np.zeros((64, 64, 3), np.uint8))
+    out.write(np.zeros((64, 64, 3), np.uint8))
+    out.release()
+    k2 = client.post(
+        "/api/video/upload", files={"file": ("clip.avi", path.read_bytes())}
+    ).json()["id"]
+    temp_path = main.get(k2).path
+    with client.websocket_connect(f"/ws/monitor/{k2}?overlay=1", headers=origin) as ws:
+        ws.send_text('{"t": 0.0}')
+        assert ws.receive_json()["frame"] == 1
+    assert main.get(k2).state == "stopped"
+    assert not temp_path.exists()
+
+    # 3. Subsequent session succeeds cleanly
+    k3 = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k3}?overlay=1", headers=origin) as ws:
+        frame = cv2.imencode(".jpg", np.zeros((60, 80, 3), np.uint8))[1].tobytes()
+        ws.send_bytes(frame)
+        assert ws.receive_json()["frame"] == 1
+        ws.send_text('{"stop": true}')

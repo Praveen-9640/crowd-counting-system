@@ -1,5 +1,6 @@
 import gc
 import os
+import threading
 from collections import deque
 from pathlib import Path
 from time import perf_counter
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ROOT = Path(__file__).resolve().parents[1] / "models"
 _MODEL_CACHE = {"key": None, "model": None, "warmed_size": None}
+_MODEL_LOCK = threading.Lock()
 
 
 def _cpu_threads():
@@ -229,11 +231,25 @@ class Detector:
                 self.note = "Acceleration unavailable or incompatible. Using CPU."
 
         cache_key = (c.model, self.device)
-        if _MODEL_CACHE["key"] == cache_key and _MODEL_CACHE["model"] is not None:
-            self.model = _MODEL_CACHE["model"]
-            # Reset predictor/ByteTrack state so each session starts with fresh IDs
-            self.model.predictor = None
-            if _MODEL_CACHE["warmed_size"] != c.size:
+        with _MODEL_LOCK:
+            if _MODEL_CACHE["key"] == cache_key and _MODEL_CACHE["model"] is not None:
+                self.model = _MODEL_CACHE["model"]
+                # Reset predictor/ByteTrack state so each session starts with fresh IDs
+                self.model.predictor = None
+                if _MODEL_CACHE["warmed_size"] != c.size:
+                    with torch.inference_mode():
+                        self.model.predict(
+                            np.zeros((c.size, c.size, 3), np.uint8),
+                            device="cpu" if self.device == "cpu" else 0,
+                            imgsz=c.size,
+                            verbose=False,
+                        )
+                    _MODEL_CACHE["warmed_size"] = c.size
+            else:
+                _MODEL_CACHE.update(key=None, model=None, warmed_size=None)
+                gc.collect()
+                self.model = YOLO(str(ROOT / (c.model + ".pt")))
+                # Warm up model once at startup to eliminate multi-second first-frame stall
                 with torch.inference_mode():
                     self.model.predict(
                         np.zeros((c.size, c.size, 3), np.uint8),
@@ -241,20 +257,9 @@ class Detector:
                         imgsz=c.size,
                         verbose=False,
                     )
-                _MODEL_CACHE["warmed_size"] = c.size
-        else:
-            _MODEL_CACHE.update(key=None, model=None, warmed_size=None)
-            gc.collect()
-            self.model = YOLO(str(ROOT / (c.model + ".pt")))
-            # Warm up model once at startup to eliminate multi-second first-frame stall
-            with torch.inference_mode():
-                self.model.predict(
-                    np.zeros((c.size, c.size, 3), np.uint8),
-                    device="cpu" if self.device == "cpu" else 0,
-                    imgsz=c.size,
-                    verbose=False,
+                _MODEL_CACHE.update(
+                    key=cache_key, model=self.model, warmed_size=c.size
                 )
-            _MODEL_CACHE.update(key=cache_key, model=self.model, warmed_size=c.size)
 
     def _tiled_track(self, img, c):
         from ultralytics.engine.results import Boxes
