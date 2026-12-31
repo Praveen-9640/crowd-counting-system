@@ -103,6 +103,13 @@ function App() {
 
   const m = rows.at(-1) || {};
 
+  function clearCanvases() {
+    for (const ref of [overlayCanvas, image]) {
+      const c = ref.current;
+      if (c) c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
+    }
+  }
+
   function finish(s, message = "Stopped", err = "") {
     if (!s || active.current !== s) return;
     active.current = null;
@@ -110,7 +117,10 @@ function App() {
     if (s.timerId) clearTimeout(s.timerId);
     s.resizeObserver?.disconnect();
     s.req?.abort();
-    if (s.socket && s.socket.readyState <= 1) s.socket.close();
+    if (s.socket) {
+      s.socket.onclose = null;
+      if (s.socket.readyState <= 1) s.socket.close();
+    }
     s.stream?.getTracks().forEach((t) => t.stop());
     if (video.current) {
       if (camera || s.camera) video.current.srcObject = null;
@@ -202,6 +212,7 @@ function App() {
     const live = () => s === active.current;
     const fail = (e) => finish(s, "Error", e.message || "Connection lost");
     overlayState.current = { data: null, stamp: 0 };
+    clearCanvases();
     lock(true);
     warn("");
     plot([]);
@@ -412,7 +423,11 @@ function App() {
 
       ws.onclose = () => {
         if (live())
-          fail(Error("Stream closed. Check the backend and allowed origins."));
+          fail(
+            Error(
+              "Stream closed unexpectedly. Backend may be waking from sleep, out of memory, or unreachable.",
+            ),
+          );
       };
 
       ws.onmessage = async (e) => {
@@ -422,7 +437,7 @@ function App() {
             const data = JSON.parse(e.data);
             if (data.error) return fail(Error(data.error));
             if (data.done) return finish(s, "Finished");
-            setUploadState(null);
+            setUploadState((prev) => (prev ? null : prev));
 
             if (useOverlay) {
               const now = performance.now();
@@ -459,6 +474,7 @@ function App() {
           }
 
           // Fallback JPEG binary path
+          setUploadState((prev) => (prev ? null : prev));
           const bitmap = await createImageBitmap(e.data);
           if (!live()) {
             bitmap.close();

@@ -1,3 +1,4 @@
+import gc
 import os
 from collections import deque
 from pathlib import Path
@@ -11,6 +12,21 @@ import psutil
 from pydantic import BaseModel, ConfigDict, Field
 
 ROOT = Path(__file__).resolve().parents[1] / "models"
+_MODEL_CACHE = {"key": None, "model": None, "warmed_size": None}
+
+
+def _cpu_threads():
+    # Respect container CPU quota (e.g. Render 0.1-1 vCPU) to avoid thread contention
+    try:
+        cg2 = Path("/sys/fs/cgroup/cpu.max")
+        if cg2.exists():
+            parts = cg2.read_text().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                cores = max(1, int(int(parts[0]) / max(1, int(parts[1]))))
+                return min(4, cores)
+    except Exception:
+        pass
+    return min(8, max(4, (os.cpu_count() or 4) // 2))
 
 
 class Settings(BaseModel):
@@ -180,8 +196,7 @@ class Detector:
         from ultralytics import YOLO
 
         ROOT.mkdir(exist_ok=True)
-        # Use physical/performance core count and limit OpenCV threads to avoid CPU contention
-        torch.set_num_threads(min(8, max(4, (os.cpu_count() or 4) // 2)))
+        torch.set_num_threads(_cpu_threads())
         cv2.setNumThreads(2)
         self._torch = torch
         self._tracker = str(Path(__file__).with_name("bytetrack_crowd.yaml"))
@@ -195,6 +210,8 @@ class Detector:
                 if c.device == "engine":
                     import tensorrt  # noqa: F401
 
+                    _MODEL_CACHE.update(key=None, model=None, warmed_size=None)
+                    gc.collect()
                     self.model = YOLO(
                         str(ROOT / f"{c.model}-{c.size}.engine"), task="detect"
                     )
@@ -210,15 +227,34 @@ class Detector:
                 self.device = "cuda"
             except Exception:
                 self.note = "Acceleration unavailable or incompatible. Using CPU."
-        self.model = YOLO(str(ROOT / (c.model + ".pt")))
-        # Warm up model once at startup to eliminate multi-second first-frame stall
-        with torch.inference_mode():
-            self.model.predict(
-                np.zeros((c.size, c.size, 3), np.uint8),
-                device="cpu" if self.device == "cpu" else 0,
-                imgsz=c.size,
-                verbose=False,
-            )
+
+        cache_key = (c.model, self.device)
+        if _MODEL_CACHE["key"] == cache_key and _MODEL_CACHE["model"] is not None:
+            self.model = _MODEL_CACHE["model"]
+            # Reset predictor/ByteTrack state so each session starts with fresh IDs
+            self.model.predictor = None
+            if _MODEL_CACHE["warmed_size"] != c.size:
+                with torch.inference_mode():
+                    self.model.predict(
+                        np.zeros((c.size, c.size, 3), np.uint8),
+                        device="cpu" if self.device == "cpu" else 0,
+                        imgsz=c.size,
+                        verbose=False,
+                    )
+                _MODEL_CACHE["warmed_size"] = c.size
+        else:
+            _MODEL_CACHE.update(key=None, model=None, warmed_size=None)
+            gc.collect()
+            self.model = YOLO(str(ROOT / (c.model + ".pt")))
+            # Warm up model once at startup to eliminate multi-second first-frame stall
+            with torch.inference_mode():
+                self.model.predict(
+                    np.zeros((c.size, c.size, 3), np.uint8),
+                    device="cpu" if self.device == "cpu" else 0,
+                    imgsz=c.size,
+                    verbose=False,
+                )
+            _MODEL_CACHE.update(key=cache_key, model=self.model, warmed_size=c.size)
 
     def _tiled_track(self, img, c):
         from ultralytics.engine.results import Boxes

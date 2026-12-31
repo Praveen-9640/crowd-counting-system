@@ -343,3 +343,52 @@ def test_default_confidence_010(client):
             body = r.json()
             assert body["confidence"] == pytest.approx(0.10)
             assert body["debug"] is dbg and body["tiled"] is tld
+
+
+def test_session_lifecycle_and_recovery(client, monkeypatch):
+    # 1. Stop followed by a new session
+    k1 = client.post("/api/webcam").json()["id"]
+    assert client.post(f"/api/video/{k1}/stop").status_code == 200
+    assert main.get(k1).state == "stopped"
+
+    # 2. Cleanup after WebSocket disconnection allows immediate new session
+    k2 = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k2}?overlay=1", headers=origin) as ws:
+        frame = cv2.imencode(".jpg", np.zeros((60, 80, 3), np.uint8))[1].tobytes()
+        ws.send_bytes(frame)
+        assert ws.receive_json()["frame"] == 1
+    assert main.get(k2).state == "stopped"
+
+    k3 = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k3}?overlay=1", headers=origin) as ws:
+        ws.send_bytes(frame)
+        assert ws.receive_json()["frame"] == 1
+
+    # 3. Genuine concurrent-session rejection while another stream is active
+    main.sessions[k3].state = "running"
+    main.sessions[k3].stop = False
+    main.sessions[k3].last_seen = main.time.monotonic()
+    k4 = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k4}", headers=origin) as ws:
+        err = ws.receive_json()["error"]
+        assert "Another stream is currently running" in err
+
+    # 4. Stale session (>60s idle) is force-stopped so new session is not blocked
+    main.sessions[k3].last_seen = main.time.monotonic() - 120
+    k5 = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k5}?overlay=1", headers=origin) as ws:
+        ws.send_bytes(frame)
+        assert ws.receive_json()["frame"] == 1
+        ws.send_text('{"stop": true}')
+    main.sessions[k3].state = "stopped"
+
+    # 5. Cleanup after Detector initialization failure
+    class BrokenDetector:
+        def __init__(self, c):
+            raise RuntimeError("Model init failed")
+
+    monkeypatch.setattr(main, "Detector", BrokenDetector)
+    k_fail = client.post("/api/webcam").json()["id"]
+    with client.websocket_connect(f"/ws/webcam/{k_fail}", headers=origin) as ws:
+        assert "error" in ws.receive_json()
+    assert main.get(k_fail).state == "error"

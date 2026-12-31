@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -18,7 +19,13 @@ from starlette.concurrency import run_in_threadpool as run
 
 from .pipeline import Analytics, Detector, Settings, gpu
 
-origins = os.getenv("ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+origins = [
+    o.strip().rstrip("/")
+    for o in os.getenv(
+        "ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if o.strip()
+]
 limit = int(os.getenv("MAX_MB", "200")) * 1024**2
 sessions = {}
 log = logging.getLogger("uvicorn.error")
@@ -31,12 +38,15 @@ class Session:
     stats: Analytics = field(default_factory=Analytics)
     state: str = "ready"
     stamp: float = field(default_factory=time.monotonic)
+    last_seen: float = field(default_factory=time.monotonic)
     stop: bool = False
     reset: bool = False
+    done_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def clean(self):
         if self.path:
             self.path.unlink(missing_ok=True)
+            self.path = None
 
     def report(self):
         return dict(
@@ -251,22 +261,50 @@ def step(s, model, cap, raw, overlay=False, target_t=None, video_fps=30.0):
 
 @app.websocket("/ws/{mode}/{key}")
 async def stream(ws: WebSocket, mode: str, key: str):
-    if ws.headers.get("origin") not in origins:
+    origin_hdr = (ws.headers.get("origin") or "").rstrip("/")
+    if origin_hdr not in origins:
         return await ws.close(1008)
     await ws.accept()
     overlay = ws.query_params.get("overlay") == "1"
     s = sessions.get(key)
-    if (
-        not s
-        or s.state != "ready"
-        or mode != ("monitor" if s.path else "webcam")
-        or any(v.state == "running" for v in sessions.values())
-    ):
+    if not s:
+        await ws.send_json(dict(error="Session expired or not found. Please upload again."))
+        return await ws.close()
+    if s.state != "ready":
+        await ws.send_json(dict(error=f"Session is already {s.state}. Please start a new upload."))
+        return await ws.close()
+    if mode != ("monitor" if s.path else "webcam"):
+        await ws.send_json(dict(error="Invalid stream mode for this session."))
+        return await ws.close()
+
+    # If a previous session is stopping or stale (>60s idle), wait briefly for it to release
+    for v in list(sessions.values()):
+        if v is not s and v.state == "running":
+            stale = not v.stop and time.monotonic() - v.last_seen > 60
+            if stale:
+                log.warning("Force-stopping stale running session")
+                v.stop = True
+            if v.stop:
+                try:
+                    await asyncio.wait_for(
+                        v.done_event.wait(), timeout=0.2 if stale else 5.0
+                    )
+                except TimeoutError:
+                    pass
+                if stale and v.state == "running":
+                    v.state = "stopped"
+                    v.clean()
+                    v.done_event.set()
+
+    if any(v is not s and v.state == "running" for v in sessions.values()):
         await ws.send_json(
-            dict(error="Session unavailable or another stream is running")
+            dict(error="Another stream is currently running. Stop it or wait for it to finish.")
         )
         return await ws.close()
+
     s.state = "running"
+    s.last_seen = time.monotonic()
+    s.done_event.clear()
     cap = None
     end = "stopped"
     recv_task = None
@@ -278,6 +316,8 @@ async def stream(ws: WebSocket, mode: str, key: str):
             if fps_val and fps_val > 0:
                 video_fps = fps_val
         model = await run(Detector, s.config)
+        if s.stop:
+            return
 
         if overlay and cap is None:
             # Bounded latest-frame-only buffer for webcam overlay mode
@@ -291,6 +331,7 @@ async def stream(ws: WebSocket, mode: str, key: str):
                 try:
                     while not s.stop:
                         msg = await asyncio.wait_for(ws.receive(), 45)
+                        s.last_seen = time.monotonic()
                         if msg.get("type") == "websocket.disconnect":
                             return
                         if "text" in msg and msg["text"]:
@@ -333,6 +374,7 @@ async def stream(ws: WebSocket, mode: str, key: str):
         else:
             while not s.stop:
                 msg = await asyncio.wait_for(ws.receive(), 45)
+                s.last_seen = time.monotonic()
                 if msg.get("type") == "websocket.disconnect":
                     raise WebSocketDisconnect()
                 if s.stop:
@@ -376,9 +418,11 @@ async def stream(ws: WebSocket, mode: str, key: str):
             recv_task.cancel()
         if cap is not None:
             await run(cap.release)
+            gc.collect()
         s.state = end
         s.stamp = time.monotonic()
         s.clean()
+        s.done_event.set()
         try:
             await ws.close()
         except RuntimeError:
