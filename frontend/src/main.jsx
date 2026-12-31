@@ -20,6 +20,7 @@ import {
 import { api, base, upload } from "./api";
 import { Chart, Density } from "./Charts";
 import { drawOverlay, syncCanvasSize } from "./overlay";
+import { UploadOverlay } from "./UploadOverlay";
 import "./style.css";
 
 const MODES = {
@@ -89,7 +90,8 @@ function App() {
     [runs, save] = useState([]),
     [frame, show] = useState(""),
     [playbackFps, setPlaybackFps] = useState(0),
-    [videoPaused, setVideoPaused] = useState(false);
+    [videoPaused, setVideoPaused] = useState(false),
+    [uploadState, setUploadState] = useState(null);
 
   const active = useRef(),
     video = useRef(),
@@ -135,6 +137,7 @@ function App() {
       );
     setPlaybackFps(0);
     setVideoPaused(false);
+    setUploadState(null);
     lock(false);
     label(message);
     warn(err);
@@ -204,6 +207,7 @@ function App() {
     plot([]);
     show("");
     setPlaybackFps(0);
+    setUploadState(camera ? null : { phase: "uploading", percent: 0 });
     label(camera ? "Opening camera" : "Uploading");
 
     try {
@@ -212,7 +216,10 @@ function App() {
 
       if (camera) {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: modeCfg.camWidth }, height: { ideal: Math.round((modeCfg.camWidth * 9) / 16) } },
+          video: {
+            width: { ideal: modeCfg.camWidth },
+            height: { ideal: Math.round((modeCfg.camWidth * 9) / 16) },
+          },
           audio: false,
         });
         if (!live()) return stream.getTracks().forEach((t) => t.stop());
@@ -226,7 +233,22 @@ function App() {
 
       const result = camera
         ? await api("webcam", {})
-        : await upload(file, label, s);
+        : await upload(
+            file,
+            (txt, pct) => {
+              if (!live()) return;
+              label(txt);
+              if (pct >= 100) {
+                setUploadState({
+                  phase: "preparing",
+                  text: "Upload complete. Preparing video...",
+                });
+              } else if (typeof pct === "number") {
+                setUploadState({ phase: "uploading", percent: pct });
+              }
+            },
+            s,
+          );
       s.id = result.id;
       if (!live()) return api("video/" + s.id + "/stop", {});
       await api("model/configure/" + s.id, runConfig);
@@ -234,6 +256,9 @@ function App() {
 
       const useOverlay = camera || !videoError.current;
       label("Loading model…");
+      if (!camera) {
+        setUploadState({ phase: "preparing", text: "Loading model…" });
+      }
 
       const ws = (s.socket = new WebSocket(
         base.replace(/^http/, "ws") +
@@ -265,7 +290,11 @@ function App() {
         });
       }
 
-      if (useOverlay && video.current && typeof ResizeObserver !== "undefined") {
+      if (
+        useOverlay &&
+        video.current &&
+        typeof ResizeObserver !== "undefined"
+      ) {
         const ro = (s.resizeObserver = new ResizeObserver(() => {
           if (live() && overlayState.current.data) redrawCurrentOverlay(false);
         }));
@@ -393,6 +422,7 @@ function App() {
             const data = JSON.parse(e.data);
             if (data.error) return fail(Error(data.error));
             if (data.done) return finish(s, "Finished");
+            setUploadState(null);
 
             if (useOverlay) {
               const now = performance.now();
@@ -576,8 +606,8 @@ function App() {
             <header>
               <h3>Video monitor</h3>
               <small>
-                {deviceLabel} / {config.model} ·{" "}
-                {activeMode.label} ({m.size || config.size}px
+                {deviceLabel} / {config.model} · {activeMode.label} (
+                {m.size || config.size}px
                 {config.tiled ? " · 2x2 tiled" : ""})
               </small>
             </header>
@@ -641,10 +671,7 @@ function App() {
               {camera && !busy && !frame && <p>Start to allow camera access</p>}
               <div
                 className="overlay-wrap"
-                hidden={
-                  frame === "ready" ||
-                  (camera ? !busy : !preview)
-                }
+                hidden={frame === "ready" || (camera ? !busy : !preview)}
               >
                 <video
                   key={camera ? "camera" : preview}
@@ -668,6 +695,7 @@ function App() {
                   hidden={frame !== "overlay"}
                 />
               </div>
+              <UploadOverlay state={uploadState} />
             </div>
             <div className="flex gap-2 flex-wrap items-center my-4">
               {busy ? (
@@ -733,7 +761,9 @@ function App() {
                   ))}
                 </div>
                 <small className="block mt-2">
-                  Green solid: active ByteTrack IDs · Dashed amber: raw YOLO candidates (distinguishes missed YOLO detections vs tracker rejections).
+                  Green solid: active ByteTrack IDs · Dashed amber: raw YOLO
+                  candidates (distinguishes missed YOLO detections vs tracker
+                  rejections).
                 </small>
               </div>
             )}
@@ -843,16 +873,22 @@ function App() {
                   : "→"}
             </p>
             <small>
-              Estimated occupancy = max(0, Initial ({config.initialOccupancy}) + Entries − Exits).
-              Net flow = Entries − Exits. Visible people counts everyone in-frame.
-              {config.size >= 768 && " High-detail size (≥768px) is slower on CPU."}
+              Estimated occupancy = max(0, Initial ({config.initialOccupancy}) +
+              Entries − Exits). Net flow = Entries − Exits. Visible people
+              counts everyone in-frame.
+              {config.size >= 768 &&
+                " High-detail size (≥768px) is slower on CPU."}
             </small>
           </article>
         </section>
         <section id="analytics" className="grid md:grid-cols-2 gap-4">
           <Chart title="Visible people" fields={["current"]} rows={rows} />
           <Chart title="Crossings" fields={["entries", "exits"]} rows={rows} />
-          <Chart title="Occupancy & net flow" fields={["occupancy", "netFlow"]} rows={rows} />
+          <Chart
+            title="Occupancy & net flow"
+            fields={["occupancy", "netFlow"]}
+            rows={rows}
+          />
           <Density values={m.distribution} />
         </section>
         <section id="performance" className="grid md:grid-cols-2 gap-4">
@@ -867,14 +903,34 @@ function App() {
               ["Performance mode", activeMode.label, ""],
               ["Inference resolution", m.size || config.size, " px"],
               ["Processing device", deviceLabel, ""],
-              ["Video playback FPS", !busy ? "Stopped" : videoPaused ? "Paused" : playbackFps || "—", ""],
-              ["Current inference FPS", !busy ? "Stopped" : videoPaused ? "Paused" : m.instantFps, ""],
+              [
+                "Video playback FPS",
+                !busy ? "Stopped" : videoPaused ? "Paused" : playbackFps || "—",
+                "",
+              ],
+              [
+                "Current inference FPS",
+                !busy ? "Stopped" : videoPaused ? "Paused" : m.instantFps,
+                "",
+              ],
               ["Average inference FPS", m.fps, ""],
-              ["YOLO inference (latest / mean)", m.frame ? `${m.latency} / ${m.avgMs}` : null, " ms"],
+              [
+                "YOLO inference (latest / mean)",
+                m.frame ? `${m.latency} / ${m.avgMs}` : null,
+                " ms",
+              ],
               ["Tracking latency", m.trackMs, " ms"],
               ["Frame encoding latency", m.encodeMs, " ms"],
-              ["Total processing (latest / mean)", m.frame ? `${m.totalMs} / ${m.frameMs}` : null, " ms"],
-              ["Frames processed / skipped", m.frame ? `${m.frame} / ${m.skipped ?? 0}` : null, ""],
+              [
+                "Total processing (latest / mean)",
+                m.frame ? `${m.totalMs} / ${m.frameMs}` : null,
+                " ms",
+              ],
+              [
+                "Frames processed / skipped",
+                m.frame ? `${m.frame} / ${m.skipped ?? 0}` : null,
+                "",
+              ],
               ["CPU", m.cpu ?? system.cpu, "%"],
               ["RAM", m.ram ?? system.ram, "%"],
               ["CUDA GPU", system.gpu || "None detected", ""],

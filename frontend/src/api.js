@@ -27,9 +27,13 @@ export function upload(file, progress, session) {
     req.open("POST", base + "/api/video/upload");
     req.responseType = "json";
     req.upload.onprogress = (e) => {
-      if (e.lengthComputable)
-        progress("Uploading " + Math.round((100 * e.loaded) / e.total) + "%");
+      if (e.lengthComputable) {
+        const pct = Math.round((100 * e.loaded) / e.total);
+        progress("Uploading " + pct + "%", pct);
+      }
     };
+    req.upload.onload = () =>
+      progress("Upload complete. Preparing video...", 100);
     req.onerror = req.onabort = () => reject(Error("Upload interrupted"));
     req.onload = () =>
       req.status === 201
