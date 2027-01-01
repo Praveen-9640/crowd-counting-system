@@ -434,13 +434,16 @@ async def stream(ws: WebSocket, mode: str, key: str):
             except Exception:
                 disconnected = True
     finally:
+        s.state = end
+        s.stamp = time.monotonic()
         if recv_task is not None:
             recv_task.cancel()
         if cap is not None:
-            await run(cap.release)
+            try:
+                cap.release()
+            except Exception:
+                pass
             gc.collect()
-        s.state = end
-        s.stamp = time.monotonic()
         s.clean()
         s.done_event.set()
         if not disconnected and ws.client_state == WebSocketState.CONNECTED:

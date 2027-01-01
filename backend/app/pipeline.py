@@ -1,4 +1,5 @@
 import gc
+import logging
 import os
 import threading
 from collections import deque
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 ROOT = Path(__file__).resolve().parents[1] / "models"
 _MODEL_CACHE = {"key": None, "model": None, "warmed_size": None}
 _MODEL_LOCK = threading.Lock()
+_LOG = logging.getLogger("uvicorn.error")
 
 
 def _cpu_threads():
@@ -203,8 +205,10 @@ class Detector:
         self._torch = torch
         self._tracker = str(Path(__file__).with_name("bytetrack_crowd.yaml"))
         self._tiled_tracker = None
+        self._last_raw = None
         self.device = "cpu"
         self.note = ""
+        t_init0 = perf_counter()
         if c.device != "cpu":
             try:
                 if not gpu():
@@ -260,6 +264,14 @@ class Detector:
                 _MODEL_CACHE.update(
                     key=cache_key, model=self.model, warmed_size=c.size
                 )
+        _LOG.info(
+            "Detector ready: model=%s device=%s size=%s cached=%s initMs=%.1f",
+            c.model,
+            self.device,
+            c.size,
+            _MODEL_CACHE["key"] == cache_key,
+            (perf_counter() - t_init0) * 1000,
+        )
 
     def _tiled_track(self, img, c):
         from ultralytics.engine.results import Boxes
@@ -447,25 +459,46 @@ class Detector:
         data["avgConfidence"] = avg_conf
 
         if c.debug:
-            with self._torch.inference_mode():
-                raw_res = self.model.predict(
-                    img,
-                    classes=[0],
-                    conf=0.05,
-                    iou=0.75,
-                    max_det=200,
-                    imgsz=c.size,
-                    device="cpu" if self.device == "cpu" else 0,
-                    verbose=False,
-                    rect=self.device != "engine",
-                )[0]
-            raw_boxes = raw_res.boxes.cpu()
-            raw_confs = raw_boxes.conf.tolist() if len(raw_boxes) else []
-            raw_xyxyn = raw_boxes.xyxyn.tolist() if len(raw_boxes) else []
-            raw_n = len(raw_confs)
-            filt_n = sum(1 for sc in raw_confs if sc >= c.confidence)
-            if c.tiled:
-                filt_n = max(filt_n, filtered_count)
+            # Run secondary low-conf raw probe on frame 1 and every 10th frame to avoid 2x CPU load
+            if self._last_raw is None or stats.frames == 1 or stats.frames % 10 == 0:
+                with self._torch.inference_mode():
+                    raw_res = self.model.predict(
+                        img,
+                        classes=[0],
+                        conf=0.05,
+                        iou=0.75,
+                        max_det=200,
+                        imgsz=c.size,
+                        device="cpu" if self.device == "cpu" else 0,
+                        verbose=False,
+                        rect=self.device != "engine",
+                    )[0]
+                raw_boxes = raw_res.boxes.cpu()
+                raw_confs = raw_boxes.conf.tolist() if len(raw_boxes) else []
+                raw_xyxyn = raw_boxes.xyxyn.tolist() if len(raw_boxes) else []
+                raw_n = len(raw_confs)
+                filt_n = sum(1 for sc in raw_confs if sc >= c.confidence)
+                if c.tiled:
+                    filt_n = max(filt_n, filtered_count)
+                self._last_raw = (
+                    raw_n,
+                    filt_n,
+                    [
+                        [
+                            round(raw_xyxyn[i][0], 4),
+                            round(raw_xyxyn[i][1], 4),
+                            round(raw_xyxyn[i][2], 4),
+                            round(raw_xyxyn[i][3], 4),
+                            round(raw_confs[i], 3),
+                        ]
+                        for i in range(raw_n)
+                        if raw_confs[i] >= 0.08
+                    ],
+                )
+            raw_n, filt_n, raw_box_list = self._last_raw
+            if stats.frames > 1 and stats.frames % 10 != 0:
+                filt_n = filtered_count
+                raw_n = max(raw_n, filt_n)
             active_n = len(tracks)
             data["diagnostics"] = dict(
                 rawDetections=raw_n,
@@ -479,17 +512,7 @@ class Detector:
                 trackMs=round(track_ms, 2),
             )
             if not render:
-                data["rawBoxes"] = [
-                    [
-                        round(raw_xyxyn[i][0], 4),
-                        round(raw_xyxyn[i][1], 4),
-                        round(raw_xyxyn[i][2], 4),
-                        round(raw_xyxyn[i][3], 4),
-                        round(raw_confs[i], 3),
-                    ]
-                    for i in range(raw_n)
-                    if raw_confs[i] >= 0.08
-                ]
+                data["rawBoxes"] = raw_box_list
 
         encode_ms = 0.0
         jpeg = None

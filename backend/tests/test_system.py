@@ -439,3 +439,43 @@ def test_disconnect_during_init_and_inference(client, monkeypatch, tmp_path):
         ws.send_bytes(frame)
         assert ws.receive_json()["frame"] == 1
         ws.send_text('{"stop": true}')
+
+
+def test_stop_during_init_and_cleanup_once(client, monkeypatch, tmp_path):
+    import time as _t
+
+    clean_calls = []
+    orig_clean = main.Session.clean
+
+    def tracked_clean(self):
+        if self.path is not None:
+            clean_calls.append(str(self.path))
+        orig_clean(self)
+
+    class SlowInitDetector:
+        def __init__(self, c):
+            _t.sleep(0.2)
+
+        def process(self, img, c, s, render=True, skipped=0):
+            return None, s.update([], c)
+
+    monkeypatch.setattr(main.Session, "clean", tracked_clean)
+    monkeypatch.setattr(main, "Detector", SlowInitDetector)
+
+    path = tmp_path / "stop_init.avi"
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (64, 64))
+    out.write(np.zeros((64, 64, 3), np.uint8))
+    out.release()
+
+    key = client.post(
+        "/api/video/upload", files={"file": ("stop_init.avi", path.read_bytes())}
+    ).json()["id"]
+    with client.websocket_connect(f"/ws/monitor/{key}?overlay=1", headers=origin):
+        assert client.post(f"/api/video/{key}/stop").status_code == 200
+    for _ in range(20):
+        if main.get(key).state == "stopped":
+            break
+        _t.sleep(0.05)
+    assert main.get(key).state == "stopped"
+    # Temp file unlinked exactly once (idempotent clean)
+    assert len(clean_calls) == 1

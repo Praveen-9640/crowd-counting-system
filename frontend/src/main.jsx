@@ -153,20 +153,25 @@ function App() {
     warn(err);
   }
 
+  async function checkBackend(alive = () => true) {
+    try {
+      const h = await api("health");
+      if (alive()) connect(h);
+      const info = await api("system/info");
+      if (alive()) report(info);
+    } catch {
+      if (alive()) connect(false);
+    }
+  }
+
   useEffect(() => {
     let alive = true;
-    async function poll() {
-      try {
-        const h = await api("health");
-        if (alive) connect(h);
-        const info = await api("system/info");
-        if (alive) report(info);
-      } catch {
-        if (alive) connect(false);
-      }
-    }
-    poll();
-    const timer = setInterval(poll, 5000);
+    const isAlive = () => alive;
+    checkBackend(isAlive);
+    // Poll every 15s only when idle and tab is visible to avoid saturating 0.1 vCPU
+    const timer = setInterval(() => {
+      if (!active.current && !document.hidden) checkBackend(isAlive);
+    }, 15000);
     const leave = () => finish(active.current);
     window.addEventListener("pagehide", leave);
     return () => {
@@ -213,6 +218,10 @@ function App() {
     const fail = (e) => finish(s, "Error", e.message || "Connection lost");
     overlayState.current = { data: null, stamp: 0 };
     clearCanvases();
+    if (!camera && video.current) {
+      video.current.pause();
+      video.current.currentTime = 0;
+    }
     lock(true);
     warn("");
     plot([]);
@@ -262,13 +271,20 @@ function App() {
           );
       s.id = result.id;
       if (!live()) return api("video/" + s.id + "/stop", {});
+      label("Connecting…");
+      if (!camera) {
+        setUploadState({
+          phase: "preparing",
+          text: "Connecting to monitoring session...",
+        });
+      }
       await api("model/configure/" + s.id, runConfig);
       if (!live()) return;
 
       const useOverlay = camera || !videoError.current;
-      label("Loading model…");
+      label("Initializing model…");
       if (!camera) {
-        setUploadState({ phase: "preparing", text: "Loading model…" });
+        setUploadState({ phase: "preparing", text: "Initializing model..." });
       }
 
       const ws = (s.socket = new WebSocket(
@@ -415,6 +431,10 @@ function App() {
           // Request frame 0 first; start native playback once model is ready
           s.time = performance.now();
           s.awaitingFirstFrame = true;
+          setUploadState({
+            phase: "preparing",
+            text: "Preparing first frame...",
+          });
           ws.send(JSON.stringify({ t: 0 }));
         } else {
           sendNext();
@@ -613,6 +633,17 @@ function App() {
                   ? "Connecting"
                   : "Offline"}
             </span>
+            {online === false && !busy && (
+              <button
+                className="ml-2 px-2 py-0.5 text-xs"
+                onClick={() => {
+                  connect(null);
+                  checkBackend();
+                }}
+              >
+                Retry
+              </button>
+            )}
             <p>{status}</p>
           </div>
         </header>
