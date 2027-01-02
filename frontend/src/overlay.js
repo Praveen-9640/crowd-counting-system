@@ -30,7 +30,7 @@ export function computeContentRect(displayW, displayH, videoW, videoH) {
     return { ox: 0, oy: (displayH - ch) / 2, cw: displayW, ch };
   }
   const cw = displayH * videoAR;
-  return { ox: (displayW - cw) / 2, oy: 0, cw, ch };
+  return { ox: (displayW - cw) / 2, oy: 0, cw, ch: displayH };
 }
 
 export function syncCanvasSize(canvas, video) {

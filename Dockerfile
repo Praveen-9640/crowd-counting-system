@@ -1,8 +1,17 @@
-﻿FROM python:3.12-slim
+FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    FLOWLINE_OFFLINE=1 \
+    YOLO_OFFLINE=true \
+    YOLO_AUTOINSTALL=false \
+    FLOWLINE_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
+    MKL_NUM_THREADS=1
 
 WORKDIR /app/backend
 
@@ -21,6 +30,9 @@ RUN pip install --no-cache-dir \
 
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY backend/app/weights.py ./app/weights.py
+RUN python app/weights.py --fetch
+
 COPY backend/ ./
 
 RUN mkdir -p /app/backend/models \
@@ -28,5 +40,6 @@ RUN mkdir -p /app/backend/models \
     && chown -R app:app /app
 
 USER app
+RUN python app/weights.py
 
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --ws-max-size 2000000"]

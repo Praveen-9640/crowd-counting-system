@@ -5,18 +5,21 @@ import os
 import tempfile
 import time
 import uuid
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
 import numpy as np
 import psutil
+from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool as run
 
-from .pipeline import Analytics, Detector, Settings, gpu
+from .pipeline import Analytics, Detector, Settings, event, gpu
 
 origins = os.getenv("ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
 limit = int(os.getenv("MAX_MB", "200")) * 1024**2
@@ -31,7 +34,7 @@ class Session:
     stats: Analytics = field(default_factory=Analytics)
     state: str = "ready"
     stamp: float = field(default_factory=time.monotonic)
-    stop: bool = False
+    stopped: asyncio.Event = field(default_factory=asyncio.Event)
     reset: bool = False
 
     def clean(self):
@@ -57,11 +60,14 @@ async def sweep():
 
 @asynccontextmanager
 async def lifespan(app):
+    app.state.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flowline")
     task = asyncio.create_task(sweep())
     try:
         yield
     finally:
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await run(app.state.worker.shutdown, True)
         for s in sessions.values():
             s.clean()
         sessions.clear()
@@ -180,7 +186,7 @@ async def history(key: str):
 @app.post("/api/video/{key}/stop")
 async def stop(key: str):
     s = get(key)
-    s.stop = True
+    s.stopped.set()
     if s.state == "ready":
         s.state = "stopped"
         s.clean()
@@ -249,137 +255,196 @@ def step(s, model, cap, raw, overlay=False, target_t=None, video_fps=30.0):
     return jpeg, data
 
 
+async def close_socket(ws, code=1000, reason=""):
+    with suppress(WebSocketDisconnect, RuntimeError, OSError):
+        await ws.close(code=code, reason=reason)
+
+
+async def receive_frames(ws, s, queue, latest):
+    """The sole socket reader also observes disconnects while the model loads."""
+    while not s.stopped.is_set():
+        msg = await ws.receive()
+        if msg["type"] == "websocket.disconnect":
+            event(
+                "Client disconnected code=%s reason=%s",
+                msg.get("code"),
+                msg.get("reason", ""),
+            )
+            return
+        ctrl = json.loads(msg["text"]) if msg.get("text") else {}
+        if ctrl.get("stop"):
+            return
+        if queue.full():
+            if not latest:
+                raise ValueError("Wait for a response before requesting another frame.")
+            queue.get_nowait()
+            s.stats.skipped += 1
+        queue.put_nowait((ctrl, msg.get("bytes") or b""))
+
+
+def initialize(config, key):
+    start = time.monotonic()
+    event(
+        "Session %s initializing %s device=%s size=%s",
+        key,
+        config.model,
+        config.device,
+        config.size,
+    )
+    try:
+        detector = Detector(config)
+    except Exception:
+        log.exception(
+            "%s Session %s detector initialization failed",
+            datetime.now(timezone.utc).isoformat(),
+            key,
+        )
+        raise
+    event(
+        "Session %s model ready in %.2fs rss=%.1f MiB",
+        key,
+        time.monotonic() - start,
+        psutil.Process().memory_info().rss / 2**20,
+    )
+    return detector
+
+
+async def wait_active(work, reader, stopped, timeout):
+    # Cancelling the asyncio future cannot preempt PyTorch. The single worker
+    # serializes the next request behind any native call still finishing.
+    future = asyncio.ensure_future(work)
+    try:
+        done, _ = await asyncio.wait(
+            (future, reader, stopped),
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if reader in done:
+            reader.result()
+            raise WebSocketDisconnect()
+        if stopped in done:
+            raise WebSocketDisconnect()
+        if not done:
+            raise TimeoutError()
+        return future.result()
+    finally:
+        future.cancel()
+        await asyncio.gather(future, return_exceptions=True)
+
+
 @app.websocket("/ws/{mode}/{key}")
 async def stream(ws: WebSocket, mode: str, key: str):
     if ws.headers.get("origin") not in origins:
-        return await ws.close(1008)
+        return await close_socket(ws, 1008)
     await ws.accept()
     overlay = ws.query_params.get("overlay") == "1"
+    handshake = ws.query_params.get("events") == "1"
     s = sessions.get(key)
-    if (
-        not s
-        or s.state != "ready"
-        or mode != ("monitor" if s.path else "webcam")
-        or any(v.state == "running" for v in sessions.values())
+    error = None
+    if not s or s.state != "ready":
+        error = "Session expired or already used. Start a new analysis."
+    elif mode != ("monitor" if s.path else "webcam"):
+        error = "Video source does not match the session."
+    elif any(
+        v.state == "running" and not v.stopped.is_set() for v in sessions.values()
     ):
-        await ws.send_json(
-            dict(error="Session unavailable or another stream is running")
-        )
-        return await ws.close()
+        error = "Another stream is active. Stop it before starting a new analysis."
+    if error:
+        with suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await ws.send_json(dict(error=error))
+        return await close_socket(ws, 1008, "Session rejected")
+
     s.state = "running"
     cap = None
     end = "stopped"
-    recv_task = None
+    stage = "model initialization"
+    loop = asyncio.get_running_loop()
+    worker = app.state.worker
+    queue = asyncio.Queue(maxsize=1 if overlay and not s.path else 2)
+    reader = asyncio.create_task(receive_frames(ws, s, queue, overlay and not s.path))
+    stopped = asyncio.create_task(s.stopped.wait())
     try:
+        if handshake:
+            await ws.send_json({"event": "model_loading"})
+        model = await wait_active(
+            loop.run_in_executor(worker, initialize, s.config, key),
+            reader,
+            stopped,
+            120,
+        )
         video_fps = 30.0
         if s.path:
+            stage = "opening video"
             cap = await run(cv2.VideoCapture, str(s.path))
-            fps_val = cap.get(cv2.CAP_PROP_FPS)
-            if fps_val and fps_val > 0:
-                video_fps = fps_val
-        model = await run(Detector, s.config)
-
-        if overlay and cap is None:
-            # Bounded latest-frame-only buffer for webcam overlay mode
-            latest = {"raw": None}
-            has_frame = asyncio.Event()
-
-            recv_err = None
-
-            async def receiver():
-                nonlocal recv_err
-                try:
-                    while not s.stop:
-                        msg = await asyncio.wait_for(ws.receive(), 45)
-                        if msg.get("type") == "websocket.disconnect":
-                            return
-                        if "text" in msg and msg["text"]:
-                            ctrl = json.loads(msg["text"])
-                            if ctrl.get("done") or ctrl.get("stop"):
-                                return
-                        raw_bytes = msg.get("bytes")
-                        if raw_bytes is not None:
-                            if latest["raw"] is not None:
-                                s.stats.skipped += 1
-                            latest["raw"] = raw_bytes
-                            has_frame.set()
-                except (WebSocketDisconnect, TimeoutError, asyncio.CancelledError):
-                    pass
-                except Exception as exc:
-                    recv_err = exc
-                finally:
-                    s.stop = True
-                    has_frame.set()
-
-            recv_task = asyncio.create_task(receiver())
-            while not s.stop:
-                await has_frame.wait()
-                has_frame.clear()
-                if recv_err is not None:
-                    raise recv_err
-                if s.stop:
-                    break
-                raw_frame = latest["raw"]
-                latest["raw"] = None
-                if raw_frame is None:
-                    continue
-                result = await run(step, s, model, None, raw_frame, True)
-                if result is None:
-                    break
-                _, data = result
-                await ws.send_json(data)
-            if recv_err is not None:
-                raise recv_err
-        else:
-            while not s.stop:
-                msg = await asyncio.wait_for(ws.receive(), 45)
-                if msg.get("type") == "websocket.disconnect":
-                    raise WebSocketDisconnect()
-                if s.stop:
-                    break
-                target_t = None
-                raw = msg.get("bytes") or b""
-                if "text" in msg and msg["text"]:
-                    ctrl = json.loads(msg["text"])
-                    if ctrl.get("done"):
-                        end = "finished"
-                        await ws.send_json(dict(done=True))
-                        break
-                    if "t" in ctrl:
-                        target_t = float(ctrl["t"])
-                result = await run(step, s, model, cap, raw, overlay, target_t, video_fps)
-                if result is None:
-                    end = "finished"
-                    await ws.send_json(dict(done=True))
-                    break
-                jpeg, data = result
-                await ws.send_json(data)
-                if jpeg is not None:
-                    await ws.send_bytes(jpeg)
-    except (WebSocketDisconnect, TimeoutError):
-        pass
+            if not cap.isOpened():
+                raise ValueError("Could not reopen uploaded video.")
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            if fps > 0:
+                video_fps = fps
+        if s.stopped.is_set() or reader.done():
+            return
+        if handshake:
+            await ws.send_json(
+                {"event": "model_ready", "device": getattr(model, "device", "cpu")}
+            )
+        while not s.stopped.is_set():
+            stage = "waiting for a frame"
+            ctrl, raw = await wait_active(queue.get(), reader, stopped, 45)
+            if ctrl.get("done"):
+                end = "finished"
+                await ws.send_json(dict(done=True))
+                break
+            target = float(ctrl["t"]) if "t" in ctrl else None
+            stage = "frame processing"
+            result = await wait_active(
+                loop.run_in_executor(
+                    worker, step, s, model, cap, raw, overlay, target, video_fps
+                ),
+                reader,
+                stopped,
+                120,
+            )
+            if result is None:
+                end = "finished"
+                await ws.send_json(dict(done=True))
+                break
+            jpeg, data = result
+            await ws.send_json(data)
+            if jpeg is not None:
+                await ws.send_bytes(jpeg)
+    except WebSocketDisconnect:
+        event("Session %s stopped during %s", key, stage)
     except Exception as exc:
         end = "error"
-        log.exception("Processing failed")
-        try:
-            await ws.send_json(
-                dict(
-                    error=str(exc)
-                    if isinstance(exc, ValueError)
-                    else "Processing failed. Check server log and model download."
-                )
-            )
-        except Exception:
-            pass
+        log.exception(
+            "%s Session %s failed during %s",
+            datetime.now(timezone.utc).isoformat(),
+            key,
+            stage,
+        )
+        if isinstance(exc, TimeoutError):
+            detail = f"Timed out during {stage}."
+        elif (
+            isinstance(exc, (ValueError, FileNotFoundError))
+            and stage == "model initialization"
+        ):
+            detail = f"Model initialization failed for {s.config.model}: {exc}"
+        elif isinstance(exc, ValueError):
+            detail = str(exc)
+        else:
+            detail = f"Failed during {stage} ({type(exc).__name__}). See server logs for session {key[:8]}."
+        with suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await ws.send_json(dict(error=detail, stage=stage))
     finally:
-        if recv_task is not None:
-            recv_task.cancel()
-        if cap is not None:
-            await run(cap.release)
         s.state = end
         s.stamp = time.monotonic()
-        s.clean()
-        try:
-            await ws.close()
-        except RuntimeError:
-            pass
+        s.stopped.set()
+        reader.cancel()
+        stopped.cancel()
+        with CancelScope(shield=True):
+            await asyncio.gather(reader, stopped, return_exceptions=True)
+            # Never release a decoder while a native frame read is in flight.
+            if cap is not None:
+                await loop.run_in_executor(worker, cap.release)
+            s.clean()
+            await close_socket(ws, 1011 if end == "error" else 1000, end)

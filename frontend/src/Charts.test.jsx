@@ -69,3 +69,9 @@ test("overlay draws readable labels and clears when stale", () => {
   );
   expect(calls.some((c) => c[0] === "strokeRect")).toBe(false);
 });
+
+test("portrait footage uses the full height of a landscape video panel", () => {
+  expect(computeContentRect(800, 600, 360, 480)).toEqual({
+    ox: 175, oy: 0, cw: 450, ch: 600,
+  });
+});

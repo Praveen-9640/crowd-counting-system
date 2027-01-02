@@ -63,7 +63,7 @@ const defaults = {
   heat: 0,
   density: false,
   tiled: false,
-  debug: true,
+  debug: false,
 };
 
 const cards = [
@@ -104,6 +104,7 @@ function App() {
   function finish(s, message = "Stopped", err = "") {
     if (!s || active.current !== s) return;
     active.current = null;
+    clearTimeout(s.startupTimer);
     if (s.rafId) cancelAnimationFrame(s.rafId);
     if (s.timerId) clearTimeout(s.timerId);
     s.resizeObserver?.disconnect();
@@ -111,6 +112,7 @@ function App() {
     if (s.socket && s.socket.readyState <= 1) s.socket.close();
     s.stream?.getTracks().forEach((t) => t.stop());
     if (video.current) {
+      video.current.onended = null;
       if (camera || s.camera) video.current.srcObject = null;
       else video.current.pause();
     }
@@ -187,6 +189,10 @@ function App() {
 
   async function start() {
     if (active.current) return;
+    if (!camera && video.current) {
+      video.current.pause();
+      if (video.current.readyState) video.current.currentTime = 0;
+    }
     const runConfig = { ...config };
     const modeCfg = MODES[runConfig.mode] || MODES.balanced;
     const s = (active.current = {
@@ -218,7 +224,6 @@ function App() {
         if (!live()) return stream.getTracks().forEach((t) => t.stop());
         s.stream = stream;
         video.current.srcObject = stream;
-        await video.current.play();
         stream.getVideoTracks()[0].onended = () =>
           fail(Error("Camera disconnected"));
       }
@@ -233,7 +238,7 @@ function App() {
       if (!live()) return;
 
       const useOverlay = camera || !videoError.current;
-      label("Loading model…");
+      label("Connecting…");
 
       const ws = (s.socket = new WebSocket(
         base.replace(/^http/, "ws") +
@@ -241,7 +246,7 @@ function App() {
           (camera ? "webcam" : "monitor") +
           "/" +
           s.id +
-          (useOverlay ? "?overlay=1" : ""),
+          (useOverlay ? "?overlay=1&events=1" : "?events=1"),
       ));
 
       // Native playback FPS + responsive resize + adaptive stale overlay guard loop
@@ -365,25 +370,36 @@ function App() {
         };
       }
 
-      ws.onopen = async () => {
-        if (!live()) return;
-        if (!camera && useOverlay && video.current) {
+      s.startupTimer = setTimeout(() => {
+        if (live()) fail(Error("No model-ready response within 135 seconds. Check backend version and logs."));
+      }, 135000);
+
+      async function beginPlayback() {
+        if (!live() || s.ready) return;
+        s.ready = true;
+        clearTimeout(s.startupTimer);
+        label("Model ready");
+        if (useOverlay) {
           try {
             await video.current.play();
-          } catch {
-            // Autoplay fallback
+          } catch (err) {
+            if (live()) fail(Error("Playback failed after model readiness: " + err.message));
+            return;
           }
-        }
-        if (useOverlay) {
+          if (!live()) return;
           show("overlay");
           startPlaybackLoop();
         }
         sendNext();
-      };
+      }
 
-      ws.onclose = () => {
-        if (live())
-          fail(Error("Stream closed. Check the backend and allowed origins."));
+      ws.onopen = () => { if (live()) label("Loading model…"); };
+      ws.onclose = ({ code, reason, wasClean }) => {
+        console.info("Flowline WebSocket closed", { code, reason, wasClean });
+        if (live()) {
+          const phase = s.ready ? "processing" : "model startup";
+          fail(Error(`Connection closed during ${phase} (${code}): ${reason || "no reason received"}. Check server logs.`));
+        }
       };
 
       ws.onmessage = async (e) => {
@@ -392,6 +408,8 @@ function App() {
           if (typeof e.data === "string") {
             const data = JSON.parse(e.data);
             if (data.error) return fail(Error(data.error));
+            if (data.event === "model_loading") return label("Loading model…");
+            if (data.event === "model_ready") return await beginPlayback();
             if (data.done) return finish(s, "Finished");
 
             if (useOverlay) {
@@ -654,7 +672,7 @@ function App() {
                   playsInline
                   muted
                   onError={() => {
-                    if (!camera) {
+                    if (!camera && preview) {
                       videoError.current = true;
                       warn(
                         "Browser preview unavailable. Using server-rendered frames.",

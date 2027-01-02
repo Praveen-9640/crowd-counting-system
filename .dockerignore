@@ -1,4 +1,4 @@
-﻿.git
+.git
 .gitignore
 .venv
 **/.venv
@@ -18,3 +18,8 @@
 frontend
 docs
 scripts
+
+backend/models/
+**/*.pt
+**/*.engine
+**/*.onnx

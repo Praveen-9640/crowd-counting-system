@@ -1,5 +1,8 @@
+import gc
+import logging
 import os
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
@@ -10,7 +13,32 @@ import numpy as np
 import psutil
 from pydantic import BaseModel, ConfigDict, Field
 
-ROOT = Path(__file__).resolve().parents[1] / "models"
+from .weights import ROOT, checkpoint
+
+log = logging.getLogger("uvicorn.error")
+
+
+def event(message, *args):
+    log.info("%s " + message, datetime.now(timezone.utc).isoformat(), *args)
+
+
+class ModelCache:
+    """Access only from the single inference worker. Never cache a tracker."""
+
+    def __init__(self):
+        self.key = self.value = None
+
+    def acquire(self, c, load):
+        key = (c.model, c.device, c.size if c.device == "engine" else None)
+        if self.key != key:
+            self.value = self.key = None
+            gc.collect()
+            self.value = load(c)
+            self.key = key
+        return self.value
+
+
+cache = ModelCache()
 
 
 class Settings(BaseModel):
@@ -139,7 +167,9 @@ class Analytics:
                 (norm * 255).astype(np.uint8), cv2.COLORMAP_TURBO
             )
             color = cv2.resize(color_small, (w, h), interpolation=cv2.INTER_LINEAR)
-            alpha = cv2.resize(norm * np.float32(c.heat), (w, h), interpolation=cv2.INTER_LINEAR)
+            alpha = cv2.resize(
+                norm * np.float32(c.heat), (w, h), interpolation=cv2.INTER_LINEAR
+            )
             img[:] = cv2.blendLinear(img, color, 1.0 - alpha, alpha)
         if c.density:
             layer = img.copy()
@@ -177,17 +207,31 @@ def gpu():
 class Detector:
     def __init__(self, c):
         import torch
+        import yaml
+        from ultralytics.trackers.byte_tracker import BYTETracker
+
+        self._torch = torch
+        self.model, self.device, self.note = cache.acquire(c, self._load)
+        params = yaml.safe_load(
+            Path(__file__).with_name("bytetrack_crowd.yaml").read_text()
+        )
+        self._tracker = BYTETracker(SimpleNamespace(**params), frame_rate=30)
+        self._tiled_tracker = None
+
+    @staticmethod
+    def _load(c):
+        import torch
         from ultralytics import YOLO
 
-        ROOT.mkdir(exist_ok=True)
-        # Use physical/performance core count and limit OpenCV threads to avoid CPU contention
-        torch.set_num_threads(min(8, max(4, (os.cpu_count() or 4) // 2)))
-        cv2.setNumThreads(2)
-        self._torch = torch
-        self._tracker = str(Path(__file__).with_name("bytetrack_crowd.yaml"))
-        self._tiled_tracker = None
-        self.device = "cpu"
-        self.note = ""
+        threads = int(os.getenv("FLOWLINE_THREADS", min(4, os.cpu_count() or 1)))
+        from ultralytics.utils import torch_utils
+
+        # Ultralytics 8.3.228 select_device resets torch threads on first predict.
+        # This service has a single inference worker and one process-wide policy.
+        torch_utils.NUM_THREADS = max(1, threads)
+        torch.set_num_threads(torch_utils.NUM_THREADS)
+        cv2.setNumThreads(1)
+        device, note = "cpu", ""
         if c.device != "cpu":
             try:
                 if not gpu():
@@ -195,30 +239,35 @@ class Detector:
                 if c.device == "engine":
                     import tensorrt  # noqa: F401
 
-                    self.model = YOLO(
-                        str(ROOT / f"{c.model}-{c.size}.engine"), task="detect"
+                    path = ROOT / f"{c.model}-{c.size}.engine"
+                    if not path.is_file():
+                        raise FileNotFoundError(path)
+                    model = YOLO(str(path), task="detect")
+                    model.predict(
+                        np.zeros((c.size, c.size, 3), np.uint8),
+                        device=0,
+                        imgsz=c.size,
+                        verbose=False,
                     )
-                    with torch.inference_mode():
-                        self.model.predict(
-                            np.zeros((c.size, c.size, 3), np.uint8),
-                            device=0,
-                            imgsz=c.size,
-                            verbose=False,
-                        )
-                    self.device = "engine"
-                    return
-                self.device = "cuda"
+                    return model, "engine", ""
+                device = "cuda"
             except Exception:
-                self.note = "Acceleration unavailable or incompatible. Using CPU."
-        self.model = YOLO(str(ROOT / (c.model + ".pt")))
-        # Warm up model once at startup to eliminate multi-second first-frame stall
+                log.warning("Acceleration unavailable, using CPU", exc_info=True)
+                note = "Acceleration unavailable or incompatible. Using CPU."
+        event("Checking %s weights", c.model)
+        path = checkpoint(c.model, download=os.getenv("FLOWLINE_OFFLINE") != "1")
+        event("Loading %s on %s", path.name, device)
+        model = YOLO(str(path))
+        # PT accepts dynamic input shapes. Warm once with a small tensor.
+        event("Warm-up started for %s", c.model)
         with torch.inference_mode():
-            self.model.predict(
-                np.zeros((c.size, c.size, 3), np.uint8),
-                device="cpu" if self.device == "cpu" else 0,
-                imgsz=c.size,
+            model.predict(
+                np.zeros((320, 320, 3), np.uint8),
+                device="cpu" if device == "cpu" else 0,
+                imgsz=320,
                 verbose=False,
             )
+        return model, device, note
 
     def _tiled_track(self, img, c):
         from ultralytics.engine.results import Boxes
@@ -310,7 +359,7 @@ class Detector:
             else self._torch.zeros((0, 6), dtype=self._torch.float32)
         )
         det_boxes = Boxes(det_tensor, (h, w))
-        tracked = self._tiled_tracker.update(det_boxes, img)
+        tracked = self._tiled_tracker.update(det_boxes.numpy(), img)
         xyxy_list = []
         xyxyn_list = []
         xywhn_list = []
@@ -370,11 +419,9 @@ class Detector:
             ) = self._tiled_track(img, c)
         else:
             with self._torch.inference_mode():
-                result = self.model.track(
+                result = self.model.predict(
                     img,
                     classes=[0],
-                    tracker=self._tracker,
-                    persist=True,
                     conf=c.confidence,
                     iou=0.70,
                     max_det=150,
@@ -385,12 +432,26 @@ class Detector:
                 )[0]
             infer_ms = float(result.speed["inference"])
             post_ms = float(result.speed.get("postprocess", 0.0))
-            boxes = result.boxes.cpu()
-            xyxy = boxes.xyxy.int().tolist() if len(boxes) else []
-            xyxyn = boxes.xyxyn.tolist() if len(boxes) else []
-            xywhn = boxes.xywhn.tolist() if len(boxes) else []
-            ids_list = boxes.id.tolist() if boxes.id is not None else None
-            confs = boxes.conf.tolist() if len(boxes) else []
+            # YOLO.track installs persistent callbacks on the predictor. Keep
+            # ByteTrack outside YOLO so debug predictions cannot advance it.
+            track_start = perf_counter()
+            tracked = self._tracker.update(result.boxes.cpu().numpy(), img)
+            post_ms += (perf_counter() - track_start) * 1000
+            xyxy, xyxyn, xywhn, ids_list, confs = [], [], [], [], []
+            for row in tracked:
+                x1, y1, x2, y2, tid, score = map(float, row[:6])
+                xyxy.append([int(x1), int(y1), int(x2), int(y2)])
+                xyxyn.append([x1 / w, y1 / h, x2 / w, y2 / h])
+                xywhn.append(
+                    [
+                        (x1 + x2) / (2 * w),
+                        (y1 + y2) / (2 * h),
+                        (x2 - x1) / w,
+                        (y2 - y1) / h,
+                    ]
+                )
+                ids_list.append(int(tid))
+                confs.append(score)
             filtered_count = len(xyxy)
 
         t_track0 = perf_counter()
@@ -459,12 +520,16 @@ class Detector:
                 cv2.polylines(img, [points], False, (255, 194, 95), 2)
             for i, (x, y, r, b) in enumerate(xyxy):
                 label = (
-                    f"ID: {int(ids_list[i])} | " if ids_list is not None else "Person | "
+                    f"ID: {int(ids_list[i])} | "
+                    if ids_list is not None
+                    else "Person | "
                 ) + f"{confs[i]:.0%}"
                 cv2.rectangle(img, (x, y), (r, b), (164, 246, 61), 3)
                 cv2.putText(img, label, (x, max(20, y - 6)), 0, 0.55, (164, 246, 61), 2)
             te0 = perf_counter()
-            jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+            jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])[
+                1
+            ].tobytes()
             encode_ms = (perf_counter() - te0) * 1000
         else:
             # Lightweight normalized overlay payload for client-side canvas rendering
