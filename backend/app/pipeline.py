@@ -395,17 +395,19 @@ class Detector:
     def process(self, img, c, stats, render=True, skipped=None):
         t = perf_counter()
         h, w = img.shape[:2]
-        max_dim = max(960, c.size)
+        infer_size = c.size
+        max_dim = max(1280, infer_size)
         if max(h, w) > max_dim:
             scale = max_dim / max(h, w)
             img = cv2.resize(
                 img,
                 (max(1, int(w * scale)), max(1, int(h * scale))),
-                interpolation=cv2.INTER_LINEAR,
+                interpolation=cv2.INTER_AREA,
             )
             h, w = img.shape[:2]
 
         filtered_count = 0
+        raw_boxes = None
         if c.tiled:
             (
                 infer_ms,
@@ -418,28 +420,48 @@ class Detector:
                 confs,
             ) = self._tiled_track(img, c)
         else:
+            # Single-pass inference: when debug=True, predict once at 0.05 and filter in memory
+            pred_conf = min(0.05, c.confidence) if c.debug else c.confidence
             with self._torch.inference_mode():
                 result = self.model.predict(
                     img,
                     classes=[0],
-                    conf=c.confidence,
-                    iou=0.70,
-                    max_det=150,
-                    imgsz=c.size,
+                    conf=pred_conf,
+                    iou=0.60,
+                    max_det=200,
+                    imgsz=infer_size,
                     device="cpu" if self.device == "cpu" else 0,
                     verbose=False,
                     rect=self.device != "engine",
                 )[0]
             infer_ms = float(result.speed["inference"])
             post_ms = float(result.speed.get("postprocess", 0.0))
+            raw_boxes = result.boxes.cpu()
+            if len(raw_boxes):
+                b_xyxy = raw_boxes.xyxy
+                bw = b_xyxy[:, 2] - b_xyxy[:, 0]
+                bh = b_xyxy[:, 3] - b_xyxy[:, 1]
+                # Filter by user confidence and reject implausible tiny/flat noise fragments
+                keep_mask = (raw_boxes.conf >= c.confidence) & (bw >= 6) & (bh >= 12) & (bw <= bh * 2.5)
+                filt_boxes = raw_boxes[keep_mask]
+            else:
+                filt_boxes = raw_boxes
+            filtered_count = len(filt_boxes)
+
             # YOLO.track installs persistent callbacks on the predictor. Keep
             # ByteTrack outside YOLO so debug predictions cannot advance it.
             track_start = perf_counter()
-            tracked = self._tracker.update(result.boxes.cpu().numpy(), img)
+            tracked = self._tracker.update(filt_boxes.numpy(), img)
             post_ms += (perf_counter() - track_start) * 1000
+            filt_xyxy = filt_boxes.xyxy.tolist() if filtered_count else []
             xyxy, xyxyn, xywhn, ids_list, confs = [], [], [], [], []
             for row in tracked:
                 x1, y1, x2, y2, tid, score = map(float, row[:6])
+                # Snap to exact YOLO detection box when index is valid (avoids Kalman lag on skipped frames)
+                if len(row) > 7:
+                    idx = int(row[7])
+                    if 0 <= idx < filtered_count:
+                        x1, y1, x2, y2 = filt_xyxy[idx]
                 xyxy.append([int(x1), int(y1), int(x2), int(y2)])
                 xyxyn.append([x1 / w, y1 / h, x2 / w, y2 / h])
                 xywhn.append(
@@ -452,7 +474,6 @@ class Detector:
                 )
                 ids_list.append(int(tid))
                 confs.append(score)
-            filtered_count = len(xyxy)
 
         t_track0 = perf_counter()
         tracks = []
@@ -467,25 +488,26 @@ class Detector:
         data["avgConfidence"] = avg_conf
 
         if c.debug:
-            with self._torch.inference_mode():
-                raw_res = self.model.predict(
-                    img,
-                    classes=[0],
-                    conf=0.05,
-                    iou=0.75,
-                    max_det=200,
-                    imgsz=c.size,
-                    device="cpu" if self.device == "cpu" else 0,
-                    verbose=False,
-                    rect=self.device != "engine",
-                )[0]
-            raw_boxes = raw_res.boxes.cpu()
+            if raw_boxes is None:
+                with self._torch.inference_mode():
+                    raw_res = self.model.predict(
+                        img,
+                        classes=[0],
+                        conf=0.05,
+                        iou=0.60,
+                        max_det=200,
+                        imgsz=infer_size,
+                        device="cpu" if self.device == "cpu" else 0,
+                        verbose=False,
+                        rect=self.device != "engine",
+                    )[0]
+                raw_boxes = raw_res.boxes.cpu()
             raw_confs = raw_boxes.conf.tolist() if len(raw_boxes) else []
             raw_xyxyn = raw_boxes.xyxyn.tolist() if len(raw_boxes) else []
             raw_n = len(raw_confs)
-            filt_n = sum(1 for sc in raw_confs if sc >= c.confidence)
-            if c.tiled:
-                filt_n = max(filt_n, filtered_count)
+            filt_n = filtered_count if not c.tiled else max(
+                sum(1 for sc in raw_confs if sc >= c.confidence), filtered_count
+            )
             active_n = len(tracks)
             data["diagnostics"] = dict(
                 rawDetections=raw_n,
